@@ -1,6 +1,6 @@
 import gc
 import os
-import sys
+import posix
 
 
 def _parse_ints(raw):
@@ -59,35 +59,29 @@ def solve_batch(raw):
     out = []
     out_append = out.append
 
-    # Reusable sparse buffers indexed directly by signed literals (-cap..-1, 1..cap)
     cap = 0
     sp_adj = []
-    sp_disc = []
 
     for inst in range(t):
         n = tokens[pos]
         m = tokens[pos + 1]
         cpos = pos + 2
         end = cpos + (m << 1)
-        sparse = (m << 2) < n * 3
+        sparse = (m << 2) < n
 
         if sparse:
             if n > cap:
                 cap = n
-                size = (cap << 1) + 1
-                sp_adj = [[] for _ in range(size)]
-                sp_disc = [0] * size
+                sp_adj = [*map(list, [()] * ((cap << 1) + 1))]
             adj = sp_adj
-            disc = sp_disc
             starts = set(tokens[cpos:end])
         else:
-            size = (n << 1) + 1
-            adj = [[] for _ in range(size)]
-            disc = [0] * size
+            adj = [*map(list, [()] * ((n << 1) + 1))]
             starts = range(1, n + 1)
+        disc = [0] * ((n << 1) + 1)
 
         # Store (~a -> b) in adj[a] and (~b -> a) in adj[b] to skip negations while building
-        for a, b in zip(tokens[cpos:end:2], tokens[cpos + 1 : end : 2]):
+        for a, b in zip(tokens[cpos:end:2], tokens[cpos + 1:end:2]):
             if a != b:
                 adj[a].append(b)
                 adj[b].append(a)
@@ -209,10 +203,7 @@ def solve_batch(raw):
         out_append(b"SAT\n" if sat else b"UNSAT\n")
         if sparse and inst + 1 < t:
             for x in starts:
-                if adj[x]:
-                    adj[x].clear()
-                disc[x] = 0
-                disc[-x] = 0
+                adj[x].clear()
 
     return b"".join(out)
 
@@ -224,7 +215,7 @@ def main():
 
     in_file = None
     try:
-        for name in os.listdir(in_dir):
+        for name in posix.listdir(in_dir):
             if name.endswith(".in"):
                 in_file = name
                 break
@@ -232,29 +223,31 @@ def main():
         pass
 
     if in_file is not None:
-        in_fd = os.open(f"{in_dir}/{in_file}", os.O_RDONLY)
-        size = os.fstat(in_fd).st_size
-        raw = os.read(in_fd, size) if size > 0 else b""
+        in_fd = posix.open(f"{in_dir}/{in_file}", posix.O_RDONLY)
+        size = posix.fstat(in_fd).st_size
+        raw = posix.read(in_fd, size) if size > 0 else b""
         while len(raw) < size:
-            chunk = os.read(in_fd, size - len(raw))
+            chunk = posix.read(in_fd, size - len(raw))
             if not chunk:
                 break
             raw += chunk
-        os.close(in_fd)
+        posix.close(in_fd)
 
         ans = solve_batch(raw)
 
-        out_fd = os.open(
+        out_fd = posix.open(
             f"{out_dir}/{in_file[:-3]}.out",
-            os.O_WRONLY | os.O_CREAT | os.O_TRUNC,
+            posix.O_WRONLY | posix.O_CREAT | posix.O_TRUNC,
             0o644,
         )
         view = memoryview(ans)
         while view:
-            view = view[os.write(out_fd, view) :]
-        os.close(out_fd)
-        os._exit(0)
+            view = view[posix.write(out_fd, view):]
+        posix.close(out_fd)
+        posix._exit(0)
     else:
+        import sys
+
         raw = sys.stdin.buffer.read()
         if raw:
             sys.stdout.buffer.write(solve_batch(raw))
