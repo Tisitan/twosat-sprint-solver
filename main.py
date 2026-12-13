@@ -1,257 +1,258 @@
 import gc
 import os
-import posix
+import sys
+
+
+# Store -v as 3200 + v. This is one extra bit (32) in the hundreds
+# digit pair, and makes every graph and state index nonnegative.
+OFFSET = 3200
 
 
 def _parse_ints(raw):
-    """Parse whitespace-separated decimal integers using CPython's C _json scanner."""
-    if len(raw) >= 4096:
-        try:
-            import _json
+    # Decode a block at a time with one byte per digit in a Python int.
+    # Keep a simple path for short inputs and nonstandard separators.
+    def simple():
+        return [v if v > 0 else OFFSET - v for v in map(int, raw.split())]
 
-            def ctx():
-                pass
+    if len(raw) < 2048 or raw[-1] != 10 or sys.byteorder != "little":
+        return simple()
 
-            ctx.__dict__.update(
-                strict=True,
-                object_hook=None,
-                object_pairs_hook=None,
-                array_hook=None,
-                parse_float=float,
-                parse_int=int,
-                parse_constant=None,
-                parse_object=None,
-                parse_array=None,
-                parse_string=None,
-                memo={},
-            )
-            trans = bytes.maketrans(b" \n", b",,")
-            body = raw[:-1] if raw[-1] == 10 else raw.rstrip()
-            text = "[" + body.translate(trans).decode("ascii") + "]"
-            tokens, end = _json.make_scanner(ctx)(text, 0)
-            if end == len(text):
-                return tokens
-        except Exception:
-            pass
-    return list(map(int, raw.split()))
+    table = bytearray(b"\xff" * 256)
+    table[48:58] = range(10)
+    table[45] = 16
+    table[10] = table[32] = 32
+
+    # Extend each block to a complete line (at most 12 bytes more).
+    step = 24576
+    whole = int.from_bytes
+    ones = whole(b"\x01" * (step + 12), "little")
+    digits = ones * 15
+    low_bytes = whole(b"\xff\x00" * (step // 2 + 6), "little")
+    untag = bytes(range(128)) * 2
+    buf = bytearray()
+    pos = 0
+    while pos < len(raw):
+        end = raw.find(b"\n", pos + step) + 1 or len(raw)
+        block = raw[pos:end].translate(table)
+        if b"\xff" in block or end - pos > step + 12:
+            return simple()
+        x = whole(block, "little")
+        sep = (x >> 5) & ones
+        minus = (x >> 4) & ones
+        last = sep >> 8
+        if sep & (last | 1):
+            return simple()
+
+        # Borrow from the next separator at every minus. The borrow runs
+        # through all digits of that literal, including its last digit.
+        negative = (sep - minus) & last
+        # The byte at each digit now holds 10 * previous + current (<= 99).
+        pairs = (x & digits) * 0x0A01
+        # Mark separators two or three bytes after a separator, treating
+        # the start of the block as a boundary too. These lack hundreds.
+        short = sep * 0x01010000 | 0x010100
+        hundreds = sep ^ (sep & short)
+        # A fifth decimal digit is at most 1 (M <= 12000). Its low
+        # bit also reads as zero for the minus in a token like -2000.
+        fifth = (x << 40) & (hundreds ^ (hundreds & (short << 16)))
+
+        # Put the low pair at the final digit and the high pair at the
+        # separator. Tag both bytes so zeroes survive removal of the gaps.
+        packed = (pairs & (last * 255)) ^ ((pairs << 24) & (hundreds * 255))
+        if fifth:
+            packed += fifth * 100
+        packed ^= (last * 0x8080) ^ (negative << 13)
+        compact = packed.to_bytes(end - pos, "little").translate(untag, b"\0")
+
+        # Convert each pair of base-100 digits into one unsigned short.
+        y = whole(compact, "little")
+        values = (y & low_bytes) + 100 * ((y >> 8) & low_bytes)
+        buf.extend(values.to_bytes(len(compact), "little"))
+        pos = end
+    return memoryview(buf).cast("H")
+
+
+def _tarjan(adj, state, n, opp):
+    # Only the residual graph matters. Committed literals have already
+    # propagated, so an edge out of a true literal always ends at a true one.
+    sys.setrecursionlimit(max(sys.getrecursionlimit(), 5500))
+    order = [0 if not s else -1 for s in state]
+    stack = []
+    clock = 1
+
+    def visit(u):
+        nonlocal clock
+        clock += 1
+        order[u] = low = start = clock
+        stack.append(u)
+        for v in adj[opp[u]]:
+            d = order[v]
+            if not d:
+                d = visit(v)
+                if not d:
+                    return 0
+            if 0 < d < low:
+                low = d
+        if low == start:
+            # Negative discovery numbers identify finished components.
+            while True:
+                v = stack.pop()
+                if order[opp[v]] == -start:
+                    return 0
+                order[v] = -start
+                if v == u:
+                    break
+        return low
+
+    for i in range(1, n + 1):
+        for x in (i, opp[i]):
+            if not order[x] and not visit(x):
+                return False
+    return True
+
+
+def _sat(adj, n, m, literals, starts, opp):
+    # Each (a OR b) adds -a -> b and -b -> a. Store edges from -a in adj[a].
+    # For large, low-density graphs, seeding the queue with units can
+    # resolve long chains. Elsewhere a doubled edge handles (a OR a).
+    units = []
+    it = iter(literals)
+    if n >= 800 and n <= m <= 3 * n:
+        for a, b in zip(it, it):
+            if a == b:
+                units.append(a)
+            else:
+                adj[a].append(b)
+                adj[b].append(a)
+    else:
+        for a, b in zip(it, it):
+            adj[a].append(b)
+            adj[b].append(a)
+
+    size = OFFSET + n + 1
+    # 0 is unset, 1 true, 2 false. Sparse trials touch few entries.
+    state = bytearray(size) if 4 * m < n else [0] * size
+    for u in units:
+        if state[u] == 2:
+            return False
+        if not state[u]:
+            state[u] = 1
+            state[opp[u]] = 2
+            units.extend(adj[opp[u]])
+
+    committed = bool(units)
+    failures = rolled_back = 0
+    for x in starts:
+        # A variable appearing with just one sign can always take that sign.
+        if state[x] or not adj[x] or not adj[opp[x]]:
+            continue
+
+        # A consistent implication closure can be kept permanently. Every
+        # clause touching it is satisfied. A conflict forces the opposite.
+        t = x
+        while True:
+            state[t] = 1
+            state[opp[t]] = 2
+            trail = [t]
+            for u in trail:
+                for v in adj[opp[u]]:
+                    value = state[v]
+                    if not value:
+                        state[v] = 1
+                        state[opp[v]] = 2
+                        trail.append(v)
+                    elif value == 2:
+                        break
+                else:
+                    continue
+                break
+            else:
+                committed = True
+                break
+
+            if t != x:
+                return False
+            # If the conflict came from u -> -u, the unit v = -u is
+            # forced. Its reverse path forces -x as well, and can rule
+            # out many other guesses that would hit the same conflict.
+            t = v if v == opp[u] else opp[x]
+            if committed:
+                for v in trail:
+                    state[v] = state[opp[v]] = 0
+            else:
+                state = bytearray(size) if 4 * m < n else [0] * size
+
+            # Cap repeated scans of the same failed subgraph. Successful
+            # trials visit disjoint vertices, so the total remains linear.
+            failures += 1
+            rolled_back += len(trail)
+            if failures == 8 or rolled_back >= n:
+                return _tarjan(adj, state, n, opp)
+    return True
+
+
+def _solve(tokens, dest=None):
+    # One graph for the whole batch. Leave a gap between polarities to
+    # keep the same numbering even when successive N values differ.
+    cap = 0
+    pos = 1
+    for _ in range(tokens[0]):
+        cap = max(cap, tokens[pos])
+        pos += 2 + 2 * tokens[pos + 1]
+    gap = OFFSET - cap - 1
+    adj = [[] for _ in range(cap + 1)] + [None] * gap + [[] for _ in range(cap + 1)]
+    opp = list(range(OFFSET, OFFSET + cap + 1)) + [0] * gap + list(range(cap + 1))
+
+    out = []
+    pos = 1
+    for _ in range(tokens[0]):
+        n, m = tokens[pos], tokens[pos + 1]
+        pos += 2
+        end = pos + 2 * m
+        literals = tokens[pos:end]
+        sparse = 4 * m < n
+        if sparse:
+            # Reuse these integers for building, searching and clearing.
+            if isinstance(literals, memoryview):
+                literals = literals.tolist()
+            starts = literals
+        else:
+            starts = range(1, n + 1)
+        ok = _sat(adj, n, m, literals, starts, opp)
+        out.append(b"SAT\n" if ok else b"UNSAT\n")
+        pos = end
+
+        if end < len(tokens):
+            if sparse:
+                for v in starts:
+                    adj[v].clear()
+            else:
+                for row in adj[1:n + 1]:
+                    row.clear()
+                for row in adj[OFFSET + 1:OFFSET + n + 1]:
+                    row.clear()
+
+    result = b"".join(out)
+    if dest is None:
+        return result
+    with open(dest, "wb") as f:
+        f.write(result)
+    os._exit(0)
 
 
 def solve_batch(raw):
-    """Solve a batch of 2-SAT formulas and return newline-terminated SAT/UNSAT bytes."""
-    tokens = _parse_ints(raw)
-    t = tokens[0]
-    pos = 1
-
-    s_stack = []
-    p_stack = []
-    dfs_stack = []
-    units = []
-    queue = []
-    s_push = s_stack.append
-    s_pop = s_stack.pop
-    p_push = p_stack.append
-    p_pop = p_stack.pop
-    d_push = dfs_stack.append
-    d_pop = dfs_stack.pop
-    u_push = units.append
-    q_push = queue.append
-    q_pop = queue.pop
-    out = []
-    out_append = out.append
-
-    cap = 0
-    sp_adj = []
-
-    for inst in range(t):
-        n = tokens[pos]
-        m = tokens[pos + 1]
-        cpos = pos + 2
-        end = cpos + (m << 1)
-        sparse = (m << 2) < n
-
-        if sparse:
-            if n > cap:
-                cap = n
-                sp_adj = [*map(list, [()] * ((cap << 1) + 1))]
-            adj = sp_adj
-            starts = set(tokens[cpos:end])
-        else:
-            adj = [*map(list, [()] * ((n << 1) + 1))]
-            starts = range(1, n + 1)
-        disc = [0] * ((n << 1) + 1)
-
-        # Store (~a -> b) in adj[a] and (~b -> a) in adj[b] to skip negations while building
-        for a, b in zip(tokens[cpos:end:2], tokens[cpos + 1:end:2]):
-            if a != b:
-                adj[a].append(b)
-                adj[b].append(a)
-            else:
-                u_push(a)
-        pos = end
-
-        done = (n << 1) + 1
-        done_false = done + 1
-        cid = done_false
-        sat = True
-
-        # Phase 1: Unit propagation resolves forced literals and chains in one linear pass
-        if units:
-            for u in units:
-                du = disc[u]
-                if du == done_false:
-                    sat = False
-                    break
-                if not du:
-                    disc[u] = done
-                    disc[-u] = done_false
-                    q_push(u)
-            units.clear()
-
-            while sat and queue:
-                u = q_pop()
-                for v in adj[-u]:
-                    dv = disc[v]
-                    if not dv:
-                        disc[v] = done
-                        disc[-v] = done_false
-                        q_push(v)
-                    elif dv == done_false:
-                        sat = False
-                        break
-            queue.clear()
-
-        # Phase 2: Iterative Gabow SCC with pure-literal, complementary-SCC, and early-UNSAT pruning
-        if sat:
-            timer = 0
-            for x in starts:
-                if disc[x]:
-                    continue
-                nx = -x
-                if not adj[x] or not adj[nx]:
-                    disc[x] = done
-                    disc[nx] = done
-                    continue
-
-                timer += 1
-                disc[x] = timer
-                s_push(x)
-                p_push(timer)
-                d_push(x)
-
-                while dfs_stack:
-                    u = dfs_stack[-1]
-                    nbrs = adj[-u]
-                    while nbrs:
-                        v = nbrs.pop()
-                        dv = disc[v]
-                        if not dv:
-                            nv = -v
-                            vnbrs = adj[nv]
-                            if not vnbrs:
-                                disc[v] = done
-                                if not disc[nv]:
-                                    disc[nv] = done
-                                continue
-                            timer += 1
-                            disc[v] = timer
-                            s_push(v)
-                            p_push(timer)
-                            d_push(v)
-                            u = v
-                            nbrs = vnbrs
-                        elif dv < done and p_stack[-1] > dv:
-                            while p_stack[-1] > dv:
-                                p_pop()
-                            top = p_stack[-1]
-                            if top <= disc[-u] < done or top <= disc[-v] < done:
-                                sat = False
-                                break
-                    else:
-                        d_pop()
-                        if p_stack[-1] == disc[u]:
-                            p_pop()
-                            if s_stack[-1] == u:
-                                s_pop()
-                                disc[u] = done
-                                nu = -u
-                                if not disc[nu]:
-                                    disc[nu] = done
-                            else:
-                                cid += 1
-                                while True:
-                                    w = s_pop()
-                                    nw = -w
-                                    if disc[nw] == cid:
-                                        sat = False
-                                        break
-                                    disc[w] = cid
-                                    if not disc[nw]:
-                                        disc[nw] = done
-                                    if w == u:
-                                        break
-                                if not sat:
-                                    break
-                        continue
-                    break
-                if not sat:
-                    break
-
-            s_stack.clear()
-            p_stack.clear()
-            dfs_stack.clear()
-
-        out_append(b"SAT\n" if sat else b"UNSAT\n")
-        if sparse and inst + 1 < t:
-            for x in starts:
-                adj[x].clear()
-
-    return b"".join(out)
-
-
-def main():
-    gc.disable()
-    in_dir = os.environ.get("MAKEFUN_INPUT_DIR", "/input")
-    out_dir = os.environ.get("MAKEFUN_OUTPUT_DIR", "/output")
-
-    in_file = None
-    try:
-        for name in posix.listdir(in_dir):
-            if name.endswith(".in"):
-                in_file = name
-                break
-    except OSError:
-        pass
-
-    if in_file is not None:
-        in_fd = posix.open(f"{in_dir}/{in_file}", posix.O_RDONLY)
-        size = posix.fstat(in_fd).st_size
-        raw = posix.read(in_fd, size) if size > 0 else b""
-        while len(raw) < size:
-            chunk = posix.read(in_fd, size - len(raw))
-            if not chunk:
-                break
-            raw += chunk
-        posix.close(in_fd)
-
-        ans = solve_batch(raw)
-
-        out_fd = posix.open(
-            f"{out_dir}/{in_file[:-3]}.out",
-            posix.O_WRONLY | posix.O_CREAT | posix.O_TRUNC,
-            0o644,
-        )
-        view = memoryview(ans)
-        while view:
-            view = view[posix.write(out_fd, view):]
-        posix.close(out_fd)
-        posix._exit(0)
-    else:
-        import sys
-
-        raw = sys.stdin.buffer.read()
-        if raw:
-            sys.stdout.buffer.write(solve_batch(raw))
+    return _solve(_parse_ints(raw))
 
 
 if __name__ == "__main__":
-    main()
+    gc.disable()
+    root = os.getenv("MAKEFUN_INPUT_DIR", "/input")
+    if os.path.isdir(root) and (names := os.listdir(root)):
+        name, = names
+        with open(root + "/" + name, "rb") as src:
+            tokens = _parse_ints(src.read())
+        output = os.getenv("MAKEFUN_OUTPUT_DIR", "/output")
+        _solve(tokens, output + "/" + name[:-3] + ".out")
+    raw = sys.stdin.buffer.read()
+    if raw:
+        sys.stdout.buffer.write(solve_batch(raw))
